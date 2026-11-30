@@ -1,0 +1,23 @@
+# AGENTS.md
+
+## ツール
+
+- Python の依存管理には uv を用いる。
+
+## 完了の定義
+
+変更後は次が通ることを確認する。
+
+```sh
+# 例: cargo test && cargo clippy -- -D warnings
+```
+
+## 触らないもの
+
+- `third_party/`
+- `build/`
+
+## 環境
+
+- Ubuntu 24.04 をベースとした docker コンテナ上で実行されている
+
