@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# check-terminal-passthrough: 今いる端末の経路が OSC 52 と kitty graphics を通すかを確かめる
+#
+# Neovim のコピー(OSC 52)と画像表示(kitty graphics protocol)が、ConPTY や herdr などの
+# 間に挟まるものに捨てられていないかを切り分けるために使う(#69, #70)。
+# 結果は issue に貼れる Markdown の表の1行として出力する。
+set -euo pipefail
+
+# 8x8 の市松模様の PNG。c と r で端末のセル数に引き伸ばして表示する
+readonly TEST_PNG_BASE64="iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAGUlEQVR42mP4+uHZgxwtTJIBqyiQZBiUOgBJA4ghjqrXDwAAAABJRU5ErkJggg=="
+readonly TEST_IMAGE_COLS=16
+readonly TEST_IMAGE_ROWS=8
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0")
+
+OSC 52 でテスト用の文字列をクリップボードに送り、端末の貼り付けで戻ってくるかを確かめる。
+続けて kitty graphics protocol で画像を表示し、見えたかを尋ねる。
+EOF
+}
+
+# OSC 52 でクリップボードに書き込む。Neovim の vim.ui.clipboard.osc52 と同じく包まずに送る
+send_osc52_copy() {
+    local text="$1"
+    printf '\033]52;c;%s\a' "$(printf '%s' "${text}" | base64 | tr -d '\n')"
+}
+
+# q=2 で端末からの応答を止める。応答があると、後の read に混ざる
+send_kitty_test_image() {
+    printf '\033_Gf=100,a=T,q=2,c=%d,r=%d;%s\033\\' \
+        "${TEST_IMAGE_COLS}" "${TEST_IMAGE_ROWS}" "${TEST_PNG_BASE64}"
+    printf '\n'
+}
+
+check_osc52() {
+    local token pasted=""
+    token="passthrough-test-$$-$(date +%s)"
+
+    send_osc52_copy "${token}" >&2
+    echo "OSC 52 で ${token} をクリップボードに送りました。" >&2
+    echo "端末の貼り付け(Ctrl+Shift+V / Cmd+V)で貼り付けて Enter を押してください。" >&2
+    read -r -p "> " pasted || true
+
+    if [[ "${pasted}" == "${token}" ]]; then
+        echo "ok"
+    else
+        echo "NG"
+    fi
+}
+
+check_kitty_graphics() {
+    local answer=""
+
+    echo >&2
+    send_kitty_test_image >&2
+    read -r -p "上に市松模様の画像が見えましたか? [y/n] " answer || true
+
+    case "${answer}" in
+        y | Y) echo "ok" ;;
+        *) echo "NG" ;;
+    esac
+}
+
+describe_route() {
+    if [[ -n "${SSH_TTY:-}" ]]; then
+        echo "ssh"
+    else
+        echo "direct"
+    fi
+}
+
+describe_multiplexer() {
+    if [[ "${HERDR_ENV:-}" == "1" ]]; then
+        echo "herdr"
+    elif [[ -n "${TMUX:-}" ]]; then
+        echo "tmux"
+    else
+        echo "-"
+    fi
+}
+
+describe_nvim_has_wsl() {
+    if command -v nvim >/dev/null 2>&1; then
+        nvim --headless --clean '+lua io.write(vim.fn.has("wsl"))' +qa </dev/null 2>/dev/null
+    else
+        echo "-"
+    fi
+}
+
+main() {
+    case "${1:-}" in
+        "") ;;
+        -h | --help)
+            usage
+            return 0
+            ;;
+        *)
+            usage >&2
+            return 1
+            ;;
+    esac
+
+    local osc52_result kitty_result
+    osc52_result="$(check_osc52)"
+    kitty_result="$(check_kitty_graphics)"
+
+    echo
+    echo "| 経路 | マルチプレクサ | OSC 52 | kitty graphics | has(\"wsl\") | TERM | TERM_PROGRAM |"
+    echo "| --- | --- | --- | --- | --- | --- | --- |"
+    echo "| $(describe_route) | $(describe_multiplexer) | ${osc52_result} | ${kitty_result} | $(describe_nvim_has_wsl) | ${TERM:--} | ${TERM_PROGRAM:--} |"
+}
+
+main "$@"

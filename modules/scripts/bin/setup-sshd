@@ -3,6 +3,9 @@
 #
 # git は導入済みの前提。openssh-server を入れて sshd を起動する。
 # install.sh より前に使えるよう、lib/ には依存しない。
+#
+# --wsl では、Windows 版 WezTerm の SSH ドメインから WSL へ入るための設定もする(#70)。
+# wsl.exe 経由だと間に ConPTY が挟まり、画像やクリップボードのシーケンスが捨てられるため。
 set -euo pipefail
 
 APT_PACKAGES=(
@@ -14,59 +17,204 @@ APT_PACKAGES=(
     vim
 )
 
-#=============================
-# Pre-checks
-#=============================
-if [[ "$(uname -s)" != "Linux" ]]; then
-    echo "Error: this script is for Ubuntu hosts only." >&2
-    exit 1
-fi
+# Windows 側で OpenSSH Server を動かしても 22 番とぶつからないようにする
+readonly WSL_SSH_PORT=2222
+# cloud-init が置く 50-cloud-init.conf (PasswordAuthentication yes) より先に読ませる。
+# sshd_config は最初に現れた値が有効になる
+readonly WSL_SSHD_DROPIN=/etc/ssh/sshd_config.d/10-wsl.conf
 
-if ! command -v sudo >/dev/null 2>&1; then
-    echo "Error: 'sudo' command not found. Please install sudo to run this script." >&2
-    exit 1
-fi
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [--wsl]
 
-sudo -v || {
-    echo "Error: Sudo privileges are required to run this script." >&2
-    exit 1
+  --wsl  WSL 用に、127.0.0.1:${WSL_SSH_PORT} で公開鍵認証だけを受け付ける。
+         Windows 側の ~/.ssh/id_ed25519.pub を authorized_keys に登録する(なければ作る)。
+         wsl.exe で入った端末から実行する。
+EOF
 }
 
-#=============================
-# APT: Install OpenSSH
-#=============================
-sudo apt-get update -y
-sudo apt-get install -y --no-install-recommends "${APT_PACKAGES[@]}"
+is_wsl() {
+    grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null
+}
 
-#=============================
-# Enable & start sshd
-#=============================
+check_prerequisites() {
+    if [[ "$(uname -s)" != "Linux" ]]; then
+        echo "Error: this script is for Ubuntu hosts only." >&2
+        exit 1
+    fi
+
+    if ! command -v sudo >/dev/null 2>&1; then
+        echo "Error: 'sudo' command not found. Please install sudo to run this script." >&2
+        exit 1
+    fi
+
+    sudo -v || {
+        echo "Error: Sudo privileges are required to run this script." >&2
+        exit 1
+    }
+}
+
+# WSL の VM を起こしたまま sshd を待ち受けさせるため、systemd を必須にする
+check_wsl_prerequisites() {
+    if ! is_wsl; then
+        echo "Error: --wsl must be run inside WSL." >&2
+        exit 1
+    fi
+
+    if [[ ! -d /run/systemd/system ]]; then
+        cat >&2 <<'EOF'
+Error: systemd is not running in this WSL distribution.
+/etc/wsl.conf に次を書き、Windows 側で `wsl.exe --shutdown` してから再実行してください。
+
+[boot]
+systemd=true
+EOF
+        exit 1
+    fi
+}
+
+install_openssh() {
+    sudo apt-get update -y
+    sudo apt-get install -y --no-install-recommends "${APT_PACKAGES[@]}"
+}
+
 # systemd 環境なら enable/start、そうでなければ service で起動する。
-if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files ssh.service >/dev/null 2>&1; then
-    sudo systemctl enable --now ssh
-else
-    sudo service ssh start
-fi
+start_sshd() {
+    if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files ssh.service >/dev/null 2>&1; then
+        sudo systemctl enable --now ssh
+    else
+        sudo service ssh start
+    fi
+}
 
-#=============================
-# Firewall: allow SSH (ufw があり有効なときだけ)
-#=============================
-if command -v ufw >/dev/null 2>&1 && sudo ufw status | grep -q "Status: active"; then
-    sudo ufw allow OpenSSH
-fi
+allow_ssh_in_firewall() {
+    if command -v ufw >/dev/null 2>&1 && sudo ufw status | grep -q "Status: active"; then
+        sudo ufw allow OpenSSH
+    fi
+}
 
-#=============================
-# Finish: 接続先の案内
-#=============================
-echo
-echo "OpenSSH server setup completed successfully."
-echo
-echo "接続先候補の IP アドレス:"
-if command -v hostname >/dev/null 2>&1; then
-    for ip in $(hostname -I 2>/dev/null); do
-        echo "  ssh ${USER}@${ip}"
-    done
-fi
-echo
-echo "NOTE: 公開鍵認証を使う場合は、クライアント側から次を実行して鍵を登録してください。"
-echo "      ssh-copy-id ${USER}@<this-host-ip>"
+write_wsl_sshd_config() {
+    sudo tee "${WSL_SSHD_DROPIN}" >/dev/null <<EOF
+# Written by dotfiles: modules/scripts/bin/setup-sshd --wsl
+Port ${WSL_SSH_PORT}
+ListenAddress 127.0.0.1
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+EOF
+    # ssh.socket で待ち受けている間は sshd が一度も起動しておらず、sshd -t が要る
+    # /run/sshd がまだないことがある
+    sudo install -d -m 0755 /run/sshd
+    sudo sshd -t
+}
+
+# Ubuntu 22.10 以降は ssh.socket で待ち受けるので、ポートの変更は daemon-reload で
+# ソケットに反映させてから再起動する
+restart_sshd() {
+    sudo systemctl daemon-reload
+    if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
+        sudo systemctl restart ssh.socket
+    else
+        sudo systemctl restart ssh
+    fi
+}
+
+# Windows 側の %USERPROFILE% を WSL のパスで出力する
+print_windows_home() {
+    local profile
+    # cmd.exe は UNC パスをカレントにできず警告を出すので、Windows のドライブから実行する
+    profile="$(cd /mnt/c && cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')"
+    wslpath -u "${profile}"
+}
+
+# WezTerm(Windows)が使う鍵を、WSL の authorized_keys に登録する
+register_windows_ssh_key() {
+    if ! command -v cmd.exe >/dev/null 2>&1 || ! command -v ssh-keygen.exe >/dev/null 2>&1; then
+        echo "Warning: cmd.exe / ssh-keygen.exe が見つからないので、鍵の登録を飛ばします。" >&2
+        echo "         wsl.exe で入った端末から実行してください。" >&2
+        return 0
+    fi
+
+    local windows_home public_key
+    windows_home="$(print_windows_home)"
+    public_key="${windows_home}/.ssh/id_ed25519.pub"
+
+    if [[ ! -f "${public_key}" ]]; then
+        mkdir -p "${windows_home}/.ssh"
+        echo "Windows 側に鍵を作ります(パスフレーズは任意)。"
+        (cd "${windows_home}" && ssh-keygen.exe -t ed25519 -f '.ssh\id_ed25519')
+    fi
+
+    mkdir -p "${HOME}/.ssh"
+    chmod 700 "${HOME}/.ssh"
+    touch "${HOME}/.ssh/authorized_keys"
+    chmod 600 "${HOME}/.ssh/authorized_keys"
+
+    local key
+    key="$(tr -d '\r' <"${public_key}")"
+    if ! grep -qxF "${key}" "${HOME}/.ssh/authorized_keys"; then
+        printf '%s\n' "${key}" >>"${HOME}/.ssh/authorized_keys"
+    fi
+}
+
+print_connect_hint() {
+    echo
+    echo "OpenSSH server setup completed successfully."
+    echo
+    echo "接続先候補の IP アドレス:"
+    if command -v hostname >/dev/null 2>&1; then
+        for ip in $(hostname -I 2>/dev/null); do
+            echo "  ssh ${USER}@${ip}"
+        done
+    fi
+    echo
+    echo "NOTE: 公開鍵認証を使う場合は、クライアント側から次を実行して鍵を登録してください。"
+    echo "      ssh-copy-id ${USER}@<this-host-ip>"
+}
+
+print_wsl_connect_hint() {
+    echo
+    echo "OpenSSH server for WSL setup completed successfully."
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltn "sport = :${WSL_SSH_PORT}"
+    fi
+    echo
+    echo "Windows の PowerShell などから次で入れるか確認してください。"
+    echo "  wezterm ssh ${USER}@localhost:${WSL_SSH_PORT}"
+}
+
+main() {
+    local wsl_mode=0
+    case "${1:-}" in
+        "") ;;
+        --wsl) wsl_mode=1 ;;
+        -h | --help)
+            usage
+            return 0
+            ;;
+        *)
+            usage >&2
+            return 1
+            ;;
+    esac
+
+    check_prerequisites
+    if ((wsl_mode)); then
+        check_wsl_prerequisites
+    fi
+
+    install_openssh
+
+    if ((wsl_mode)); then
+        write_wsl_sshd_config
+        start_sshd
+        restart_sshd
+        register_windows_ssh_key
+        print_wsl_connect_hint
+    else
+        start_sshd
+        allow_ssh_in_firewall
+        print_connect_hint
+    fi
+}
+
+main "$@"
