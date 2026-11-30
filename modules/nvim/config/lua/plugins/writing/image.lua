@@ -1,5 +1,8 @@
 return {
 	"3rd/image.nvim",
+	-- WSL に wsl.exe で入ると間の ConPTY が kitty graphics のシーケンスを捨て、画像の分の
+	-- 空行だけが残る。SSH で入ったときは ConPTY を通らないので表示する(#70)
+	cond = vim.fn.has("wsl") == 0 or vim.env.SSH_TTY ~= nil,
 	event = "VeryLazy",
 	build = false, -- so that it doesn't build the rock https://github.com/3rd/image.nvim/issues/91#issuecomment-2453430239
 	opts = {

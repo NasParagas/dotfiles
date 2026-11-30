@@ -1,2 +1,5 @@
 # Clipboard images for img-clip.nvim
 pngpaste
+
+# Image conversion for image.nvim
+imagemagick
