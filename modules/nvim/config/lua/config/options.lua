@@ -61,13 +61,17 @@ vim.schedule(function()
 	vim.o.clipboard = "unnamedplus"
 end)
 
--- On SSH sessions and inside containers there is no local clipboard tool, so
--- copy through the terminal with OSC 52. Auto-detection fails on WezTerm (it
--- never answers the OSC 52 read query), so set the provider explicitly. Paste
--- falls back to the unnamed register because WezTerm blocks clipboard reads;
--- use the terminal's paste (Ctrl+Shift+V) to bring in text from outside Neovim.
+-- On SSH sessions, inside containers and on WSL there is no local clipboard
+-- tool, so copy through the terminal with OSC 52. Auto-detection fails on
+-- WezTerm (it never answers the OSC 52 read query), so set the provider
+-- explicitly. Paste falls back to the unnamed register because WezTerm blocks
+-- clipboard reads; use the terminal's paste (Ctrl+Shift+V) to bring in text
+-- from outside Neovim.
+-- WSL is checked by the kernel, not by SSH_TTY: inside herdr the panes inherit
+-- the environment of the herdr server, not of the attaching client (#69).
 local in_container = vim.fn.filereadable("/.dockerenv") == 1 or vim.fn.filereadable("/run/.containerenv") == 1
-if vim.env.SSH_TTY or in_container then
+local on_wsl = vim.fn.has("wsl") == 1
+if vim.env.SSH_TTY or in_container or on_wsl then
 	local osc52 = require("vim.ui.clipboard.osc52")
 	local function paste_fallback()
 		return vim.split(vim.fn.getreg('"'), "\n")
