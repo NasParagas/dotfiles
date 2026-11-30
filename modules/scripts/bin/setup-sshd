@@ -178,8 +178,10 @@ print_wsl_connect_hint() {
         ss -ltn "sport = :${WSL_SSH_PORT}"
     fi
     echo
+    # localhost だと Windows 側で [::1] に解決され、127.0.0.1 だけで待ち受ける sshd に届かない。
+    # mux_enable_ssh_agent は Windows でシンボリックリンクを作る権限がなく失敗するので切る
     echo "Windows の PowerShell などから次で入れるか確認してください。"
-    echo "  wezterm ssh ${USER}@localhost:${WSL_SSH_PORT}"
+    echo "  wezterm --config mux_enable_ssh_agent=false ssh ${USER}@127.0.0.1:${WSL_SSH_PORT}"
 }
 
 main() {
